@@ -121,3 +121,13 @@ def nearest_other_chunks(embeddings: list[list[float]], exclude_doc_id: str, con
         where={"doc_id": {"$ne": exclude_doc_id}},
         include=["metadatas", "embeddings", "documents"],
     )
+
+def count(config: dict) -> int:
+    """How many chunks the collection holds: the keyword index should match it."""
+    return get_collection(config=config).count()
+
+def records_by_ids(ids: list[str], config: dict) -> dict:
+    """The chunks the keyword leg found but the vector leg did not return:
+    text, metadata and the embedding needed to give them a real distance."""
+    collection = get_collection(config=config)
+    return collection.get(ids=ids, include=["embeddings", "documents", "metadatas"])
