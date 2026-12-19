@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from ctxvault.core import indexer
-import os
 import warnings
 from ctxvault.core import prune_log as log
 from ctxvault.core.pruning import DUPLICATE, SEMANTIC_REASONS, find_semantic_candidates, text_hash
@@ -69,8 +68,10 @@ class SemanticVault(BaseVault):
         if file_path.resolve().is_relative_to(self.archive_path):
             raise FileOutsideVaultError(f"The file is inside {ARCHIVE_DIR}/: archived files are not indexed.")
 
+        indexed_mtime = self._mtime_ns(file_path)
         indexer.index_file(file_path=str(file_path), config=self.config, agent_metadata=agent_metadata,
                            new_write=new_write)
+        self._remember_indexed(file_path, indexed_mtime)
 
     def index_files(self, path: str | None = None)-> tuple[list[str], list[str]]:
         base_path = self._get_base_path(path=path)
@@ -117,7 +118,9 @@ class SemanticVault(BaseVault):
         if not file_path.resolve().is_relative_to(self.vault_path):
             raise FileOutsideVaultError("The file to reindex is outside the Context Vault.")
 
+        reindexed_mtime = self._mtime_ns(file_path)
         indexer.reindex_file(file_path=str(file_path), config=self.config)
+        self._remember_indexed(file_path, reindexed_mtime)
 
     def _rebuild_collection(self) -> tuple[list[str], list[str]]:
         """Make the collection again in this version's distance space and
@@ -188,6 +191,7 @@ class SemanticVault(BaseVault):
                     indexed.append(path)
             for path in sorted(set(recorded) - set(snapshot)):
                 indexer.delete_file(file_path=path, config=self.config)
+                self._forget_indexed(Path(path))
                 dropped.append(path)
             self._evaluate_quietly("sync")
             return reindexed, indexed, dropped
@@ -298,6 +302,7 @@ class SemanticVault(BaseVault):
             self._sweep_archive(destination.parent)
             raise
         indexer.delete_file(file_path=candidate.target, config=self.config)
+        self._forget_indexed(source)
         return next(e for e in self.prune_log(policy) if e.n == row["n"])
 
     def _restore_entry(self, entry: PruneLogEntry, *, overwrite: bool) -> None:
@@ -365,9 +370,50 @@ class SemanticVault(BaseVault):
     def delete_file(self, file_path: Path)-> None:
         indexer.delete_file(file_path=str(file_path), config=self.config)
         super().delete_file(file_path=file_path)
+        self._forget_indexed(file_path)
         
     def _sync_state_path(self) -> Path | None:
         return self.db_path / _SYNC_STATE_NAME if self.db_path else None
+
+    def _sync_key(self, file_path: Path) -> str:
+        """The key `_files_snapshot` gives a file: its path joined from the
+        same vault root string, so a recorded entry matches the snapshot."""
+        relative = Path(file_path).resolve().relative_to(self.vault_path.resolve())
+        return os.path.join(str(self.vault_path), str(relative))
+
+    def _mtime_ns(self, file_path: Path) -> int | None:
+        try:
+            return os.stat(file_path).st_mtime_ns
+        except OSError:
+            return None
+
+    def _remember_indexed(self, file_path: Path, mtime_ns: int | None) -> None:
+        """After ctxvault indexed one file, put the mtime it had *before*
+        indexing in the sync record. Only that entry changes: a path the
+        vault has not indexed yet must keep differing from the record so the
+        next sync still indexes it. If there is no record yet, the first sync
+        builds it from `status()`, so there is nothing to do here. A file
+        edited while it was being indexed is left recorded at the old mtime,
+        so the next sync reindexes it instead of trusting stale chunks."""
+        if mtime_ns is None:
+            return
+        state = self._read_sync_state()
+        files = state.get("files")
+        if not isinstance(files, dict):
+            return
+        files[self._sync_key(file_path)] = mtime_ns
+        self._write_sync_state(files, state.get("synced_at"))
+
+    def _forget_indexed(self, file_path: Path) -> None:
+        """After ctxvault deleted or archived one file, drop its entry from
+        the sync record. The index no longer has it, so the next query must
+        not treat it as a file still waiting to be dropped."""
+        state = self._read_sync_state()
+        files = state.get("files")
+        if not isinstance(files, dict):
+            return
+        files.pop(self._sync_key(file_path), None)
+        self._write_sync_state(files, state.get("synced_at"))
 
     def _files_snapshot(self) -> dict[str, int]:
         """Every supported file's path and `mtime_ns`: one stat per file, and
@@ -405,14 +451,14 @@ class SemanticVault(BaseVault):
         except (OSError, ValueError):
             return {}
 
-    def _write_sync_state(self, files: dict[str, int]) -> None:
+    def _write_sync_state(self, files: dict[str, int], synced_at: str | None = None) -> None:
         path = self._sync_state_path()
         if path is None:
             return
         try:
             path.write_text(json.dumps({
                 "files": files,
-                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "synced_at": synced_at or datetime.now(timezone.utc).isoformat(),
             }))
         except OSError:
             pass    # a vault that cannot record it will check the files instead
