@@ -1,5 +1,6 @@
 """The keyword leg: it is a cache of the collection, so the tests are about it
 following writes, surviving nonsense queries, and never failing a query."""
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -238,6 +239,99 @@ def test_hybrid_without_fts5_answers_vector_only(tmp_path, monkeypatch):
     assert result.mode == "vector"
     assert result.results[0].rank_score is None
     assert result.results[0].score == 0.2
+
+
+def _fake_vector_query(query_embedding, config, n_results=5, filters=None):
+    return {"documents": [["alpha"]], "metadatas": [[_chunk("c1", "alpha")]], "distances": [[0.2]]}
+
+
+def test_hybrid_answers_vector_only_when_the_keyword_file_is_corrupt(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    keyword_index.path(config).write_bytes(b"this is not a sqlite database")
+    monkeypatch.setattr(chroma_store, "query", _fake_vector_query)
+
+    result = SemanticVault("v", config).query("alpha", n_results=1, hybrid=True)
+
+    assert result.mode == "vector"
+    assert [(hit.chunk_id, hit.score) for hit in result.results] == [("c1", 0.2)]
+    assert result.results[0].rank_score is None
+
+
+def test_hybrid_answers_vector_only_when_the_keyword_index_cannot_be_built(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+
+    def broken_rebuild(config):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(keyword_index, "rebuild", broken_rebuild)
+    monkeypatch.setattr(chroma_store, "query", _fake_vector_query)
+
+    with pytest.warns(UserWarning, match="answering vector-only"):
+        result = SemanticVault("v", config).query("alpha", n_results=1, hybrid=True)
+
+    assert result.mode == "vector"
+    assert [(hit.chunk_id, hit.score) for hit in result.results] == [("c1", 0.2)]
+
+
+def test_hybrid_answers_vector_only_when_the_keyword_schema_is_broken(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    keyword_index.upsert(config, ["c1"], [_chunk("c1", "see ERR_4021")], ["see ERR_4021"])
+    keyword_index.mark_built(config, "2026-01-01T00:00:00+00:00")
+    connection = sqlite3.connect(keyword_index.path(config))
+    try:
+        connection.execute("DROP TABLE chunks")
+        connection.execute("CREATE TABLE chunks (chunk_id TEXT)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    monkeypatch.setattr(chroma_store, "count", lambda config: 1)
+    monkeypatch.setattr(chroma_store, "query", _fake_vector_query)
+    collection = MagicMock()
+    collection.metadata = {"hnsw:space": "cosine"}
+    collection.get.return_value = {
+        "ids": ["c1"], "documents": ["alpha"], "metadatas": [_chunk("c1", "alpha")]}
+    monkeypatch.setattr(chroma_store, "get_collection", lambda config: collection)
+
+    with pytest.warns(UserWarning, match="answering vector-only"):
+        result = SemanticVault("v", config).query("alpha", n_results=1, hybrid=True)
+
+    assert result.mode == "vector"
+    assert [(hit.chunk_id, hit.score) for hit in result.results] == [("c1", 0.2)]
+
+
+def test_damaged_cached_metadata_does_not_raise_from_search(tmp_path):
+    config = _config(tmp_path)
+    keyword_index.upsert(config, ["c1"], [_chunk("c1", "see ERR_4021")], ["see ERR_4021"])
+    for bad_value in ("not-json", "[]"):
+        connection = sqlite3.connect(keyword_index.path(config))
+        try:
+            connection.execute("UPDATE chunks SET metadata = ? WHERE chunk_id = 'c1'", (bad_value,))
+            connection.commit()
+        finally:
+            connection.close()
+        assert keyword_index.search(config, "ERR_4021", limit=5) == []
+
+
+def test_hybrid_answers_from_the_vector_leg_when_cached_metadata_is_damaged(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    keyword_index.upsert(config, ["c1"], [_chunk("c1", "alpha")], ["alpha"])
+    keyword_index.mark_built(config, "2026-01-01T00:00:00+00:00")
+    connection = sqlite3.connect(keyword_index.path(config))
+    try:
+        connection.execute("UPDATE chunks SET metadata = 'not-json' WHERE chunk_id = 'c1'")
+        connection.commit()
+    finally:
+        connection.close()
+
+    monkeypatch.setattr(chroma_store, "count", lambda config: 1)
+    monkeypatch.setattr(chroma_store, "query", _fake_vector_query)
+
+    result = SemanticVault("v", config).query("alpha", n_results=1, hybrid=True)
+
+    assert result.mode == "hybrid"      # the leg was consulted, but gave no trustworthy hit
+    assert [(hit.chunk_id, hit.score) for hit in result.results] == [("c1", 0.2)]
+    assert result.results[0].rank_score == pytest.approx(1 / 61)
 
 
 def test_hybrid_is_off_by_default(tmp_path, monkeypatch):

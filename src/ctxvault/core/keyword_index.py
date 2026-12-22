@@ -40,8 +40,12 @@ def _connect(config: dict):
         return None
     index_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(index_path, timeout=10)
-    connection.execute(_SCHEMA)
-    connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    try:
+        connection.execute(_SCHEMA)
+        connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -189,11 +193,17 @@ def search(config: dict, query: str, limit: int, connection=None) -> list[dict]:
                 return search(config, query, limit, own)
     except sqlite3.Error:
         return []
-    return [
-        {"chunk_id": row[0], "doc_id": row[1], "chunk_index": row[2], "source": row[3],
-         "metadata": json.loads(row[4]), "text": row[5]}
-        for row in rows
-    ]
+    hits = []
+    for row in rows:
+        try:
+            metadata = json.loads(row[4])
+        except (TypeError, ValueError):
+            return []          # the cache is damaged; answer from the vector leg alone
+        if not isinstance(metadata, dict):
+            return []
+        hits.append({"chunk_id": row[0], "doc_id": row[1], "chunk_index": row[2], "source": row[3],
+                     "metadata": metadata, "text": row[5]})
+    return hits
 
 
 def rebuild(config: dict) -> int:
